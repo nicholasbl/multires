@@ -79,7 +79,8 @@ pub(crate) struct SourceConfig {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ImageStackSourceConfig {
-    pub(crate) field: String,
+    pub(crate) mode: ImageStackMode,
+    pub(crate) field: Option<String>,
     pub(crate) spacing: [f64; 3],
     pub(crate) discard: Vec<u16>,
 }
@@ -87,11 +88,20 @@ pub(crate) struct ImageStackSourceConfig {
 impl Default for ImageStackSourceConfig {
     fn default() -> Self {
         Self {
-            field: "labels".to_owned(),
+            mode: ImageStackMode::default(),
+            field: None,
             spacing: [1.0; 3],
             discard: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ImageStackMode {
+    #[default]
+    Label,
+    Intensity,
 }
 
 #[derive(Debug, Deserialize)]

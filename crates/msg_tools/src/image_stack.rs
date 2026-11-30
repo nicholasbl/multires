@@ -15,21 +15,28 @@ pub(crate) fn import_from_image_stack(resolved: &Resolved) -> Result<(MsgDataset
         !resolved.cli_replace_invalid,
         "--amrex-replace-invalid cannot be used for image-stack input"
     );
-    let options = resolved.config.source.image_stack.as_ref();
-    let field_name = options.map_or("labels", |options| options.field.as_str());
-    let spacing = options.map_or([1.0; 3], |options| options.spacing);
-    let discard = options.map_or(&[][..], |options| options.discard.as_slice());
+    let defaults = ImageStackSourceConfig::default();
+    let options = resolved
+        .config
+        .source
+        .image_stack
+        .as_ref()
+        .unwrap_or(&defaults);
+    let field_name = options.field.as_deref().unwrap_or(match options.mode {
+        ImageStackMode::Label => "labels",
+        ImageStackMode::Intensity => "intensity",
+    });
     let paths = collect_candidates(&resolved.input)?;
     ensure!(!paths.is_empty(), "image-stack pattern matched no files");
-    let (extent, mut values) = read_stack(&paths)?;
-    let discarded = discard_values(&mut values, discard)?;
+    let (values, discarded) = read_stack(&paths, options.mode, &options.discard)?;
+    let extent = values.bounds();
 
     let geometry = cell_center_to_point_geometry(DMat4::IDENTITY)
         .context("constructing cell-centered image-stack geometry")?;
     let level = MsgLevel {
         index_origin: IVec3::ZERO,
         point_extent: extent,
-        scale: DVec3::from_array(spacing),
+        scale: DVec3::from_array(options.spacing),
         refinement_ratio_from_coarse: None,
     };
     let mut dataset = MsgDataset::new(0.0, geometry, vec![level])?;
@@ -104,17 +111,32 @@ fn collect_candidates(example: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn read_stack(paths: &[PathBuf]) -> Result<(UVec3, MsgScalarGrid)> {
+fn read_stack(
+    paths: &[PathBuf],
+    mode: ImageStackMode,
+    discard: &[u16],
+) -> Result<(MsgScalarGrid, usize)> {
     let first_path = paths.first().context("obtaining first image")?;
     let first =
         image::open(first_path).with_context(|| format!("reading {}", first_path.display()))?;
     let width = first.width();
     let height = first.height();
     let depth = u32::try_from(paths.len()).context("image-stack depth exceeds u32")?;
-    let scalar_type = match first.color() {
+    let color = first.color();
+    let label_type = match color {
         image::ColorType::L8 => MsgScalarType::LabelU8,
         image::ColorType::L16 => MsgScalarType::LabelU16,
         color => bail!("image stack must contain single-channel L8 or L16 images, found {color:?}"),
+    };
+    if color == image::ColorType::L8 {
+        ensure!(
+            discard.iter().all(|&value| value <= u16::from(u8::MAX)),
+            "discard value exceeds the u8 image pixel range"
+        );
+    }
+    let scalar_type = match mode {
+        ImageStackMode::Label => label_type,
+        ImageStackMode::Intensity => MsgScalarType::F32,
     };
     let extent = UVec3::new(width, height, depth);
     let mut grid = MsgScalarGrid::new(extent, scalar_type);
@@ -126,34 +148,26 @@ fn read_stack(paths: &[PathBuf]) -> Result<(UVec3, MsgScalarGrid)> {
             path.display()
         );
         ensure!(
-            image.color() == first.color(),
+            image.color() == color,
             "image {} scalar type differs from the first slice",
             path.display()
         );
         let z = u32::try_from(z)?;
         let aabb = Aabb3u::new(UVec3::new(0, 0, z), UVec3::new(width, height, z + 1));
-        match scalar_type {
-            MsgScalarType::LabelU8 => grid
-                .write_u8_values(aabb, image.into_luma8().as_raw())
-                .map_err(|error| anyhow::anyhow!("writing image slice: {error:?}"))?,
-            MsgScalarType::LabelU16 => grid
-                .write_u16_values(aabb, image.into_luma16().as_raw())
-                .map_err(|error| anyhow::anyhow!("writing image slice: {error:?}"))?,
+        match image {
+            image::DynamicImage::ImageLuma8(image) => grid.write_u8_values(aabb, image.as_raw()),
+            image::DynamicImage::ImageLuma16(image) => grid.write_u16_values(aabb, image.as_raw()),
             _ => unreachable!(),
         }
+        .map_err(|error| anyhow::anyhow!("writing image slice {}: {error:?}", path.display()))?;
     }
-    Ok((extent, grid))
+    let discarded = discard_values(&mut grid, discard);
+    Ok((grid, discarded))
 }
 
-fn discard_values(values: &mut MsgScalarGrid, discard: &[u16]) -> Result<usize> {
+fn discard_values(values: &mut MsgScalarGrid, discard: &[u16]) -> usize {
     if discard.is_empty() {
-        return Ok(0);
-    }
-    if matches!(values, MsgScalarGrid::LabelU8(_)) {
-        ensure!(
-            discard.iter().all(|&value| value <= u16::from(u8::MAX)),
-            "discard value exceeds the u8 image label range"
-        );
+        return 0;
     }
     let discard = discard.iter().copied().collect::<HashSet<_>>();
     let mut positions = Vec::new();
@@ -174,16 +188,15 @@ fn discard_values(values: &mut MsgScalarGrid, discard: &[u16]) -> Result<usize> 
     for &position in &positions {
         values.clear(position);
     }
-    Ok(positions.len())
+    positions.len()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{GrayImage, Luma};
+    use image::{GrayImage, ImageBuffer, Luma};
 
-    #[test]
-    fn reads_sorted_l8_stack_and_discards_explicit_values() -> Result<()> {
+    fn create_test_directory() -> Result<PathBuf> {
         let directory = std::env::temp_dir().join(format!(
             "msg-image-stack-{}-{}",
             std::process::id(),
@@ -192,6 +205,12 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir(&directory)?;
+        Ok(directory)
+    }
+
+    #[test]
+    fn reads_sorted_l8_stack_and_discards_explicit_values() -> Result<()> {
+        let directory = create_test_directory()?;
         for (number, pixels) in [(2, [3, 0]), (1, [1, 2])] {
             let mut image = GrayImage::new(2, 1);
             for (x, value) in pixels.into_iter().enumerate() {
@@ -201,13 +220,59 @@ mod tests {
         }
 
         let paths = collect_candidates(&directory.join("slice-*.png"))?;
-        let (extent, mut values) = read_stack(&paths)?;
-        assert_eq!(extent, UVec3::new(2, 1, 2));
+        let (values, discarded) = read_stack(&paths, ImageStackMode::Label, &[0])?;
+        assert_eq!(values.bounds(), UVec3::new(2, 1, 2));
         assert_eq!(values.scalar_type(), MsgScalarType::LabelU8);
         assert_eq!(values.get(UVec3::new(0, 0, 0)), Some(1.0));
         assert_eq!(values.get(UVec3::new(0, 0, 1)), Some(3.0));
-        assert_eq!(discard_values(&mut values, &[0])?, 1);
+        assert_eq!(discarded, 1);
         assert_eq!(values.get(UVec3::new(1, 0, 1)), None);
+
+        let (values, discarded) = read_stack(&paths, ImageStackMode::Intensity, &[2])?;
+        assert_eq!(values.scalar_type(), MsgScalarType::F32);
+        assert_eq!(values.get(UVec3::new(0, 0, 0)), Some(1.0));
+        assert_eq!(values.get(UVec3::new(1, 0, 0)), None);
+        assert_eq!(values.get(UVec3::new(1, 0, 1)), Some(0.0));
+        assert_eq!(discarded, 1);
+        assert!(read_stack(&paths, ImageStackMode::Intensity, &[256]).is_err());
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn round_trips_l16_intensities_with_example_encoding() -> Result<()> {
+        let directory = create_test_directory()?;
+        let image = ImageBuffer::<Luma<u16>, _>::from_raw(3, 1, vec![0, 4096, 65535]).unwrap();
+        image.save(directory.join("intensity-1.png"))?;
+
+        let mut config: Config =
+            toml::from_str(include_str!("../examples/image-stack-intensity.toml"))?;
+        let options = config.source.image_stack.as_mut().unwrap();
+        options.field = None;
+        options.discard = vec![4096];
+        let resolved = Resolved {
+            input: directory.join("intensity-*.png"),
+            output: directory.join("intensity.msg"),
+            input_format: InputFormat::ImageStack,
+            config,
+            cli_fields: Vec::new(),
+            cli_replace_invalid: false,
+        };
+        let (dataset, _) = import_from_image_stack(&resolved)?;
+        let codecs = codec_policies(&dataset, &resolved.config)?;
+        let mut bytes = Vec::new();
+        write_msg(&dataset, &MsgWriteOptions { codecs }, &mut bytes)?;
+
+        let archive = multires::view_msg(&bytes)?;
+        let field = archive.field("intensity").unwrap();
+        assert_eq!(field.scalar_type(), MsgScalarType::F32);
+        let level = field.level(0)?;
+        assert_eq!(level.get(UVec3::ZERO)?, Some(0.0));
+        assert_eq!(level.get(UVec3::X)?, None);
+        assert_eq!(level.get(UVec3::new(2, 0, 0))?, Some(65535.0));
+        assert_eq!(archive.geometry().sample_offset(), DVec3::splat(0.5));
+        assert_eq!(archive.levels().next().unwrap().scale, [0.7, 0.7, 1.25]);
+
         std::fs::remove_dir_all(directory)?;
         Ok(())
     }

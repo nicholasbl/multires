@@ -1,0 +1,19 @@
+[input]
+path = "slices/intensity-*.png"
+format = "image-stack"
+
+[output]
+path = "intensity.msg"
+
+[source.image-stack]
+mode = "intensity"
+field = "intensity"
+spacing = [0.7, 0.7, 1.25]
+# List raw pixel values here to turn those samples into missing voxels.
+discard = []
+
+[[encoding.fields]]
+name = "intensity"
+# Allow compact encodings only when they reproduce the raw intensities exactly.
+codec = "auto:smallest"
+error = { absolute = 0.0 }

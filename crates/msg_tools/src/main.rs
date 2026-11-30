@@ -180,7 +180,7 @@ fn validate_config_for_format(config: &Config, format: InputFormat) -> Result<()
             "image-stack spacing must be finite and positive"
         );
         ensure!(
-            !images.field.is_empty(),
+            images.field.as_ref().is_none_or(|name| !name.is_empty()),
             "image-stack field name cannot be empty"
         );
         let unique = images
@@ -600,6 +600,10 @@ name = "density"
             (include_str!("../examples/vti.toml"), InputFormat::Vti),
             (
                 include_str!("../examples/image-stack.toml"),
+                InputFormat::ImageStack,
+            ),
+            (
+                include_str!("../examples/image-stack-intensity.toml"),
                 InputFormat::ImageStack,
             ),
             (include_str!("../examples/codecs.toml"), InputFormat::Vti),

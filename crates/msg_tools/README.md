@@ -16,7 +16,7 @@ Configuration is split by responsibility:
 - `[input]` and `[output]` identify files and optional formats.
 - `[source]` selects imported variables or arrays.
 - `[source.amrex]` controls AMReX-specific invalid-value handling.
-- `[source.image-stack]` controls label field naming, voxel spacing, and
+- `[source.image-stack]` controls the import mode, field naming, voxel spacing, and
   explicitly discarded values.
 - `[encoding.defaults]` sets the default MSG codec policy.
 - `[[encoding.fields]]` transforms or overrides individual final MSG fields.
@@ -73,10 +73,14 @@ Normalization maps and clamps a final field with
 original finite, strictly increasing bounds remain in archive metadata. Codec
 error tolerances remain expressed in the original physical units.
 
-Image stacks must contain consistently sized L8 or L16 images. They become
-`LabelU8` or `LabelU16` fields, respectively. Every pixel—including zero—is
-present unless its value appears in the explicit `discard` list. File names
-matching the input pattern are ordered by their numeric component.
+Image stacks must contain consistently sized L8 or L16 images. The default
+`mode = "label"` creates a `LabelU8` or `LabelU16` field named `labels`.
+Use `mode = "intensity"` to import raw pixel values into a continuous `f32`
+field named `intensity`. Both modes use voxel-center positions and let you
+override the field name with `field`. Every pixel, including zero, is present
+unless its raw value appears in `discard`. Discarding happens before any
+configured normalization. File names matching the input pattern are ordered by
+their numeric component.
 
 ```toml
 [input]
@@ -106,6 +110,9 @@ Annotated configurations are available in [`examples/`](examples):
   normalization, and error budgets.
 - [`image-stack.toml`](examples/image-stack.toml) covers labelled image-stack
   spacing and explicit discard values.
+- [`image-stack-intensity.toml`](examples/image-stack-intensity.toml) imports
+  a continuous `f32` field and allows compact encodings that preserve its
+  intensities exactly.
 - [`codecs.toml`](examples/codecs.toml) lists every codec and its requirements.
 
 Run one after replacing its sample paths and field names:
