@@ -27,7 +27,6 @@ pub(crate) fn import_from_image_stack(resolved: &Resolved) -> Result<(MsgDataset
         ImageStackMode::Intensity => "intensity",
     });
     let paths = collect_candidates(&resolved.input)?;
-    ensure!(!paths.is_empty(), "image-stack pattern matched no files");
     let (values, discarded) = read_stack(&paths, options.mode, &options.discard)?;
     let extent = values.bounds();
 
@@ -39,13 +38,16 @@ pub(crate) fn import_from_image_stack(resolved: &Resolved) -> Result<(MsgDataset
         scale: DVec3::from_array(options.spacing),
         refinement_ratio_from_coarse: None,
     };
-    let mut dataset = MsgDataset::new(0.0, geometry, vec![level])?;
+    let mut dataset =
+        MsgDataset::new(0.0, geometry, vec![level]).context("creating image-stack dataset")?;
     let scalar_type = values.scalar_type();
-    dataset.add_field(MsgField::new(
-        field_name,
-        scalar_type,
-        vec![MsgFieldLevel::new(values)],
-    ))?;
+    dataset
+        .add_field(MsgField::new(
+            field_name,
+            scalar_type,
+            vec![MsgFieldLevel::new(values)],
+        ))
+        .with_context(|| format!("adding image-stack field {field_name:?}"))?;
     Ok((
         dataset,
         format!(
@@ -60,38 +62,51 @@ pub(crate) fn import_from_image_stack(resolved: &Resolved) -> Result<(MsgDataset
     ))
 }
 
-fn collect_candidates(example: &Path) -> Result<Vec<PathBuf>> {
-    let fname = example
+fn collect_candidates(pattern: &Path) -> Result<Vec<PathBuf>> {
+    let filename = pattern
         .file_name()
-        .and_then(|x| x.to_str())
-        .context("converting example file path to string")?;
-
-    use wildmatch::WildMatch;
-
-    let fname_watch = WildMatch::new(fname);
-
-    let containing = example
+        .and_then(|name| name.to_str())
+        .with_context(|| {
+            format!(
+                "image-stack pattern {} needs a valid UTF-8 filename",
+                pattern.display()
+            )
+        })?;
+    let matcher = wildmatch::WildMatch::new(filename);
+    let directory = pattern
         .parent()
-        .context("obtaining parent directory of example")?;
-
-    let mut paths: Vec<_> = std::fs::read_dir(containing)?
-        .filter_map(|dir_item| {
-            let Ok(dir_item) = dir_item else {
-                return None;
-            };
-
-            let file_name = dir_item.file_name();
-            let Some(str_name) = file_name.to_str() else {
-                return None;
-            };
-
-            if !fname_watch.matches(str_name) {
-                return None;
-            }
-
-            Some(dir_item.path())
-        })
-        .collect();
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let entries = fs::read_dir(directory).with_context(|| {
+        format!(
+            "opening image-stack directory {} for pattern {}",
+            directory.display(),
+            pattern.display()
+        )
+    })?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "reading an entry in image-stack directory {} for pattern {}",
+                directory.display(),
+                pattern.display()
+            )
+        })?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| matcher.matches(name))
+        {
+            paths.push(entry.path());
+        }
+    }
+    ensure!(
+        !paths.is_empty(),
+        "image-stack pattern {} matched no files in {}",
+        pattern.display(),
+        directory.display()
+    );
 
     paths.sort_by_key(|path| {
         let key: String = path
@@ -117,8 +132,8 @@ fn read_stack(
     discard: &[u16],
 ) -> Result<(MsgScalarGrid, usize)> {
     let first_path = paths.first().context("obtaining first image")?;
-    let first =
-        image::open(first_path).with_context(|| format!("reading {}", first_path.display()))?;
+    let first = image::open(first_path)
+        .with_context(|| format!("reading image-stack slice {}", first_path.display()))?;
     let width = first.width();
     let height = first.height();
     let depth = u32::try_from(paths.len()).context("image-stack depth exceeds u32")?;
@@ -126,7 +141,10 @@ fn read_stack(
     let label_type = match color {
         image::ColorType::L8 => MsgScalarType::LabelU8,
         image::ColorType::L16 => MsgScalarType::LabelU16,
-        color => bail!("image stack must contain single-channel L8 or L16 images, found {color:?}"),
+        color => bail!(
+            "image-stack slice {} has color type {color:?}; expected single-channel L8 or L16",
+            first_path.display()
+        ),
     };
     if color == image::ColorType::L8 {
         ensure!(
@@ -141,16 +159,22 @@ fn read_stack(
     let extent = UVec3::new(width, height, depth);
     let mut grid = MsgScalarGrid::new(extent, scalar_type);
     for (z, path) in paths.iter().enumerate() {
-        let image = image::open(path).with_context(|| format!("reading {}", path.display()))?;
+        let image = image::open(path)
+            .with_context(|| format!("reading image-stack slice {}", path.display()))?;
         ensure!(
             image.width() == width && image.height() == height,
-            "image {} dimensions differ from the first slice",
-            path.display()
+            "image-stack slice {} is {}x{}; expected {width}x{height} to match {}",
+            path.display(),
+            image.width(),
+            image.height(),
+            first_path.display()
         );
         ensure!(
             image.color() == color,
-            "image {} scalar type differs from the first slice",
-            path.display()
+            "image-stack slice {} has color type {:?}; expected {color:?} to match {}",
+            path.display(),
+            image.color(),
+            first_path.display()
         );
         let z = u32::try_from(z)?;
         let aabb = Aabb3u::new(UVec3::new(0, 0, z), UVec3::new(width, height, z + 1));
@@ -206,6 +230,45 @@ mod tests {
         ));
         std::fs::create_dir(&directory)?;
         Ok(directory)
+    }
+
+    #[test]
+    fn resolves_bare_patterns_and_reports_missing_paths() -> Result<()> {
+        // Cargo runs unit tests from the package directory.
+        assert_eq!(
+            collect_candidates(Path::new("Cargo.toml"))?,
+            [PathBuf::from("./Cargo.toml")]
+        );
+
+        let directory = create_test_directory()?;
+        let missing_directory = directory.join("missing");
+        let pattern = missing_directory.join("slice-*.png");
+        let error = collect_candidates(&pattern).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "opening image-stack directory {} for pattern {}",
+                missing_directory.display(),
+                pattern.display()
+            )
+        );
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let pattern = directory.join("slice-*.png");
+        let error = collect_candidates(&pattern).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "image-stack pattern {} matched no files in {}",
+                pattern.display(),
+                directory.display()
+            )
+        );
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
     }
 
     #[test]

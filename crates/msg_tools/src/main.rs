@@ -41,7 +41,9 @@ fn main() -> Result<()> {
         .with_context(|| format!("writing MSG archive {}", resolved.output.display()))?;
     let archive_time = archive_start.elapsed();
     let flush_start = Instant::now();
-    writer.flush()?;
+    writer
+        .flush()
+        .with_context(|| format!("flushing MSG archive {}", resolved.output.display()))?;
     let flush_time = flush_start.elapsed();
 
     eprintln!("{import_description}");
@@ -470,9 +472,14 @@ fn parse_codec(value: &str) -> Result<MsgChunkCodecSelection> {
 
 fn reject_same_file(input: &Path, output: &Path) -> Result<()> {
     if input.is_file() && output.exists() {
+        let input = fs::canonicalize(input)
+            .with_context(|| format!("resolving input path {}", input.display()))?;
+        let output = fs::canonicalize(output)
+            .with_context(|| format!("resolving output path {}", output.display()))?;
         ensure!(
-            fs::canonicalize(input)? != fs::canonicalize(output)?,
-            "input and output must be different files"
+            input != output,
+            "input and output resolve to the same file {}",
+            input.display()
         );
     }
     Ok(())
