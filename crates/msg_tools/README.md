@@ -138,6 +138,15 @@ chunks:
 msg-probe --metadata-only simulation.msg
 ```
 
+List the distinct stored label IDs across all levels. Add `--field` to print
+only IDs for the named field, one per line. The list includes zero if zero is
+stored as a label and skips missing voxels.
+
+```sh
+msg-probe segmentation.msg --labels
+msg-probe segmentation.msg --labels --field labels
+```
+
 ## Archive processing
 
 `msg-transcode` rewrites an archive using new default or per-field codec

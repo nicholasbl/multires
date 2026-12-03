@@ -1,11 +1,12 @@
 use std::{fs, path::PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use glam::{DVec3, IVec3, UVec3};
 use multires::{
-    MSG_FORMAT_VERSION, MappedMsgArchive, MsgArchiveCodecStats, MsgArchiveFieldLevelStorage,
-    MsgArchiveLevelInfo, MsgChunkCodec, MsgGeometry, MsgNormalization, MsgScalarType,
+    MSG_FORMAT_VERSION, MappedMsgArchive, MsgArchive, MsgArchiveCodecStats, MsgArchiveField,
+    MsgArchiveFieldLevelStorage, MsgArchiveLevelInfo, MsgChunkBuffer, MsgChunkCodec, MsgGeometry,
+    MsgNormalization, MsgScalarType,
 };
 
 #[derive(Debug, Parser)]
@@ -16,6 +17,12 @@ struct Args {
     /// Validate metadata without decoding scalar chunks for value statistics.
     #[arg(long)]
     metadata_only: bool,
+    /// List the distinct label IDs present across all levels of each label field.
+    #[arg(long, conflicts_with = "metadata_only")]
+    labels: bool,
+    /// With --labels, list IDs for this field only, one per line.
+    #[arg(long, requires = "labels")]
+    field: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -31,13 +38,16 @@ struct CodecTotal {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let mapped = MappedMsgArchive::open(&args.archive)?;
+    let archive = mapped.view()?;
+    if args.labels {
+        return print_labels(&archive, args.field.as_deref());
+    }
     let file_size = u128::from(
         fs::metadata(&args.archive)
             .with_context(|| format!("reading metadata for {}", args.archive.display()))?
             .len(),
     );
-    let mapped = MappedMsgArchive::open(&args.archive)?;
-    let archive = mapped.view()?;
     let levels = archive.levels().collect::<Vec<_>>();
     let fields = archive.fields().collect::<Vec<_>>();
     let geometry = archive.geometry();
@@ -212,6 +222,66 @@ fn main() -> Result<()> {
         println!("value and codec statistics: skipped (--metadata-only)");
     }
     Ok(())
+}
+
+fn print_labels(archive: &MsgArchive<'_>, field_name: Option<&str>) -> Result<()> {
+    if let Some(name) = field_name {
+        let field = archive
+            .field(name)
+            .with_context(|| format!("field {name:?} is absent"))?;
+        ensure!(
+            field.scalar_type().is_label(),
+            "field {name:?} must be a label field"
+        );
+        for label in present_labels(&field)? {
+            println!("{label}");
+        }
+        return Ok(());
+    }
+
+    let mut fields = archive
+        .fields()
+        .filter(|info| info.scalar_type.is_label())
+        .peekable();
+    ensure!(fields.peek().is_some(), "archive has no label fields");
+    for info in fields {
+        let field = archive
+            .field(info.name)
+            .expect("field metadata and field lookup disagree");
+        let labels = present_labels(&field)?;
+        println!("{:?} ({} labels)", info.name, labels.len());
+        for label in labels {
+            println!("  {label}");
+        }
+    }
+    Ok(())
+}
+
+fn present_labels(field: &MsgArchiveField<'_>) -> Result<Vec<u16>> {
+    let mut seen = vec![false; usize::from(u16::MAX) + 1];
+    let mut buffer = MsgChunkBuffer::new(field.scalar_type());
+    for level_index in 0..field.level_count() {
+        let level = field.level(level_index)?;
+        for key in level.chunk_keys() {
+            ensure!(level.fill_chunk(key, &mut buffer)?, "MSG chunk disappeared");
+            let extent = buffer.extent();
+            for z in 0..extent.z {
+                for y in 0..extent.y {
+                    for x in 0..extent.x {
+                        if let Some(value) = buffer.get_local(UVec3::new(x, y, z)) {
+                            seen[value as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(seen
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, seen)| seen)
+        .map(|(label, _)| label as u16)
+        .collect())
 }
 
 fn accumulate_codec(totals: &mut Vec<CodecTotal>, stats: MsgArchiveCodecStats) -> Result<()> {
