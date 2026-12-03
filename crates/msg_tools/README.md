@@ -153,7 +153,9 @@ msg-probe segmentation.msg --labels --field labels
 policies. `msg-isosurface` extracts an MC33 surface from a mapped archive into
 Wavefront OBJ (`.obj`), glTF 2.0 (`.gltf`), or binary glTF (`.glb`).
 `msg-label-surface` encloses the union of selected exact labels
-with voxel faces and applies bounded Taubin smoothing by default.
+with voxel faces and applies bounded Taubin smoothing by default. Label
+selection and mesh construction run in parallel across voxel chunks, then the
+tool joins shared vertices across chunk boundaries.
 
 ```sh
 msg-transcode input.msg output.msg
