@@ -162,11 +162,22 @@ msg-transcode input.msg output.msg
 msg-isosurface simulation.msg density 0.5 density.gltf
 msg-isosurface simulation.msg density 0.5 density.glb
 msg-label-surface segmentation.msg segmentation surface.obj --label 1 --label 2
+msg-label-surface segmentation.msg segmentation surface.gltf --label 1 --label 2
 ```
 
+`msg-label-surface` supports OBJ, glTF, and GLB. For `.gltf` label surfaces
+above 5 million triangles, the top-level manifest opens all parts as separate
+objects. A sibling directory holds the binary buffers and separate
+`part-XXXXX.gltf` manifests that let you open just the parts you need in
+Blender. Keep that directory beside the top-level manifest. Adjust the part
+size with `--gltf-part-triangles`. All geometry is still extracted and, by
+default, smoothed before export. Split boundaries duplicate vertices at the
+same positions.
+
 Use `.gltf` for large meshes and keep the generated `.bin` sidecar next to the
-manifest when moving or importing it. Each export gets its own sidecar. If you
-overwrite a `.gltf`, you can delete the previous sidecar once nothing uses it.
+manifest when the surface fits in one part. Each export gets its own sidecar
+or parts directory. If you overwrite a `.gltf`, you can delete the previous
+sidecar or directory once nothing uses it.
 Use `.glb` for a single file under 4 GiB. Binary geometry takes 12 bytes per
 vertex, 12 bytes per triangle, and another 8 bytes per vertex with `--sample`.
 Export writes bounded blocks from the extracted mesh, which still resides in RAM.

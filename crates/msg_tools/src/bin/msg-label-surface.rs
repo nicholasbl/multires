@@ -6,6 +6,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use msg_tools::gltf;
 use multires::{
     LabelMeshOptions, MappedMsgArchive, Mesh3D, VertexRelaxOptions, mesh_labels,
     relax_mesh_vertices,
@@ -16,6 +17,7 @@ use multires::{
 struct Args {
     input: PathBuf,
     field: String,
+    /// Output mesh (.obj, .gltf with external binary data, or .glb).
     output: PathBuf,
     /// Label to include inside the mesh. Repeat to select a union.
     #[arg(long = "label", required = true, action = clap::ArgAction::Append)]
@@ -25,10 +27,19 @@ struct Args {
     /// Number of bounded Taubin smoothing pass pairs; zero preserves voxel faces.
     #[arg(long, default_value_t = 3)]
     smooth_iterations: usize,
+    /// Maximum triangles per independently importable .gltf part (default: 5,000,000).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=715_827_882))]
+    gltf_part_triangles: Option<u32>,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let extension = args.output.extension().and_then(|ext| ext.to_str());
+    let external_gltf = extension.is_some_and(|ext| ext.eq_ignore_ascii_case("gltf"));
+    ensure!(
+        args.gltf_part_triangles.is_none() || external_gltf,
+        "--gltf-part-triangles requires a .gltf output"
+    );
     let mapped = MappedMsgArchive::open(&args.input)?;
     let archive = mapped.view()?;
     let dataset = archive.decode_fields(&[&args.field])?;
@@ -53,7 +64,20 @@ fn main() -> Result<()> {
         !mesh.indices.is_empty(),
         "selected labels produced an empty mesh"
     );
-    write_obj(&args.output, &mesh)?;
+    if external_gltf {
+        let triangles_per_part = args.gltf_part_triangles.unwrap_or(5_000_000) as usize;
+        gltf::write_label_parts(&args.output, &mesh, triangles_per_part)?;
+    } else if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("glb")) {
+        gltf::write(
+            &args.output,
+            &mesh,
+            false,
+            gltf::Container::Binary,
+            "msg-label-surface",
+        )?;
+    } else {
+        write_obj(&args.output, &mesh)?;
+    }
     eprintln!(
         "wrote {} vertices and {} faces to {}",
         mesh.positions.len(),

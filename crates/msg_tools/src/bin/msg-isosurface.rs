@@ -7,10 +7,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use msg_tools::gltf;
 use multires::{IsosurfaceOptions, MappedMsgArchive, Mesh3D, Sample, Surface, isosurface_archive};
-
-#[path = "isosurface/gltf.rs"]
-mod gltf;
 
 #[derive(Debug, Parser)]
 #[command(about = "Extract an MC33 isosurface from a point-based MSG field")]
@@ -80,10 +78,22 @@ fn main() -> Result<()> {
     let extension = args.output.extension().and_then(|ext| ext.to_str());
     match extension {
         Some(ext) if ext.eq_ignore_ascii_case("gltf") => {
-            gltf::write(&args.output, &mesh, write_uvs, gltf::Container::External)?;
+            gltf::write(
+                &args.output,
+                &mesh,
+                write_uvs,
+                gltf::Container::External,
+                "msg-isosurface",
+            )?;
         }
         Some(ext) if ext.eq_ignore_ascii_case("glb") => {
-            gltf::write(&args.output, &mesh, write_uvs, gltf::Container::Binary)?;
+            gltf::write(
+                &args.output,
+                &mesh,
+                write_uvs,
+                gltf::Container::Binary,
+                "msg-isosurface",
+            )?;
         }
         _ => write_obj(&args.output, &mesh, write_uvs)?,
     }
