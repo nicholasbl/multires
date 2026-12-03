@@ -9,6 +9,9 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use multires::{IsosurfaceOptions, MappedMsgArchive, Mesh3D, Sample, Surface, isosurface_archive};
 
+#[path = "isosurface/gltf.rs"]
+mod gltf;
+
 #[derive(Debug, Parser)]
 #[command(about = "Extract an MC33 isosurface from a point-based MSG field")]
 struct Args {
@@ -16,6 +19,7 @@ struct Args {
     field: String,
     #[arg(allow_hyphen_values = true)]
     isovalue: f64,
+    /// Output mesh (.obj, .gltf with a .bin sidecar, or .glb)
     output: PathBuf,
     #[arg(
         long = "sample",
@@ -71,7 +75,19 @@ fn main() -> Result<()> {
         },
     )?;
     let extraction_time = extraction_start.elapsed();
-    write_obj(&args.output, &mesh, !args.sample_values.is_empty())?;
+    let export_start = Instant::now();
+    let write_uvs = !args.sample_values.is_empty();
+    let extension = args.output.extension().and_then(|ext| ext.to_str());
+    match extension {
+        Some(ext) if ext.eq_ignore_ascii_case("gltf") => {
+            gltf::write(&args.output, &mesh, write_uvs, gltf::Container::External)?;
+        }
+        Some(ext) if ext.eq_ignore_ascii_case("glb") => {
+            gltf::write(&args.output, &mesh, write_uvs, gltf::Container::Binary)?;
+        }
+        _ => write_obj(&args.output, &mesh, write_uvs)?,
+    }
+    let export_time = export_start.elapsed();
     eprintln!(
         "wrote {} vertices and {} faces to {}",
         mesh.positions.len(),
@@ -79,10 +95,11 @@ fn main() -> Result<()> {
         args.output.display()
     );
     eprintln!(
-        "timings: load {:.6}s, preparation {:.6}s, extraction {:.6}s",
+        "timings: load {:.6}s, preparation {:.6}s, extraction {:.6}s, export {:.6}s",
         load_time.as_secs_f64(),
         timings.preparation.as_secs_f64(),
-        extraction_time.as_secs_f64()
+        extraction_time.as_secs_f64(),
+        export_time.as_secs_f64()
     );
     for (index, level) in timings.per_level.iter().enumerate() {
         eprintln!(

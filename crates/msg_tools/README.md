@@ -142,11 +142,25 @@ msg-probe --metadata-only simulation.msg
 
 `msg-transcode` rewrites an archive using new default or per-field codec
 policies. `msg-isosurface` extracts an MC33 surface from a mapped archive into
-Wavefront OBJ. `msg-label-surface` encloses the union of selected exact labels
+Wavefront OBJ (`.obj`), glTF 2.0 (`.gltf`), or binary glTF (`.glb`).
+`msg-label-surface` encloses the union of selected exact labels
 with voxel faces and applies bounded Taubin smoothing by default.
 
 ```sh
 msg-transcode input.msg output.msg
-msg-isosurface simulation.msg density 0.5 density.obj
+msg-isosurface simulation.msg density 0.5 density.gltf
+msg-isosurface simulation.msg density 0.5 density.glb
 msg-label-surface segmentation.msg segmentation surface.obj --label 1 --label 2
 ```
+
+Use `.gltf` for large meshes and keep the generated `.bin` sidecar next to the
+manifest when moving or importing it. Each export gets its own sidecar. If you
+overwrite a `.gltf`, you can delete the previous sidecar once nothing uses it.
+Use `.glb` for a single file under 4 GiB. Binary geometry takes 12 bytes per
+vertex, 12 bytes per triangle, and another 8 bytes per vertex with `--sample`.
+Export writes bounded blocks from the extracted mesh, which still resides in RAM.
+
+glTF export converts to Y-up so Blender's default import in a scene with unit
+scale 1 restores the original MSG XYZ coordinates. `--sample` values import as
+the mesh's first UV layer. Blender can handle shading and material assignment
+after import.
