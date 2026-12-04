@@ -186,3 +186,63 @@ glTF export converts to Y-up so Blender's default import in a scene with unit
 scale 1 restores the original MSG XYZ coordinates. `--sample` values import as
 the mesh's first UV layer. Blender can handle shading and material assignment
 after import.
+
+## Volume preview pyramids
+
+`msg-pyramid` builds coarse 3D previews for a label, `f32`, or `f64` field. It writes a
+JSON manifest and a companion directory beside it. Each generated mip is a
+single-level `.msg` archive. The manifest references the original archive for
+mip zero. Use `--level` to select the source level in a multilevel archive.
+
+```sh
+msg-pyramid segmentation.msg labels preview.json
+msg-pyramid segmentation.msg labels preview.json --level 2 --levels 3
+msg-pyramid simulation.msg density density-preview.json
+```
+
+Each step halves the axes with more than one sample, rounding odd extents up.
+Label previews use the mode of present child labels, with ties going to the
+smallest ID. Float previews average the present child samples at each step and
+retain the source precision and normalization metadata. An entirely missing
+group stays missing. The companion index preserves either every source label
+or the full decoded source range under each brick. By default the tool stops
+after generating a preview that fits in one 32³ chunk. `--levels` sets a
+maximum number of generated mips and allows going as far as a single voxel.
+
+The tool maps its input, processes bounded batches of chunks, and streams the
+preview payloads to disk. Chunk directories and presence offsets remain in
+memory. Scratch files use the output volume. Keep the companion directory and
+source archive accessible at the paths listed in the manifest. Rebuilding a
+manifest creates a new companion directory.
+
+For a coarse demo, pass a generated archive to the appropriate surface tool:
+
+```sh
+msg-label-surface "$(jq -r '.levels[-1].archive' preview.json)" labels demo.gltf --label 1
+msg-isosurface "$(jq -r '.levels[-1].archive' density-preview.json)" density 0.5 density-demo.gltf
+```
+
+Pick a finer mip if the feature disappears at the coarsest resolution. MC33
+also needs at least two samples along each axis to form cubes.
+
+### Viewer metadata
+
+Manifest version 1 lists the finest resolution first. Each entry contains an
+archive path relative to the manifest (or an absolute path when the files use
+different drive roots), an `archive_level`, an `extent`, a column-major
+`sample_to_world` matrix for local sample centers, and an optional path to
+`label_presence` or `scalar_ranges`. Use mip zero's extent and transform for the true clip bounds.
+At an odd edge a coarse cell may extend beyond those bounds.
+
+A `.labels` index starts with the eight bytes `MSGLBL1\0`, followed by packed
+little-endian `u16` labels. The last eight bytes hold the `u64` record count.
+Immediately before that footer are sorted 24-byte records. Each record contains
+three `u32` chunk coordinates `(x, y, z)`, a `u64` byte offset from the start of
+the file, and a `u32` label count. Each label list is sorted and deduplicated.
+
+A `.ranges` index starts with the eight bytes `MSGRNG1\0`, followed by sorted
+28-byte records. Each contains three little-endian `u32` chunk coordinates
+`(x, y, z)` and two little-endian `f64` numbers for the inclusive minimum and
+maximum of the decoded mip-zero samples represented by the brick. Values use
+the field's stored units. Include ranges from neighboring bricks when an
+interpolation footprint straddles a boundary.

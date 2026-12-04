@@ -40,7 +40,7 @@ pub(super) const CODEC_PALETTE_U8: u32 = 16;
 pub(super) const CODEC_PALETTE_U16: u32 = 17;
 const CODEC_VERSION: u16 = 1;
 
-trait Scalar: Copy + PartialEq + Default + Send + Sync {
+pub(super) trait Scalar: Copy + PartialEq + Default + Send + Sync {
     const TYPE: u8;
     const WIDTH: usize;
     const LABEL: bool = false;
@@ -136,7 +136,7 @@ pub(super) struct ArchivedScalarGridView<'a> {
     pub(super) payloads: &'a [u8],
 }
 
-struct PendingScalarChunk {
+pub(super) struct PendingScalarChunk {
     key: [u32; 3],
     mask: [u64; MASK_WORDS],
     mask_full: bool,
@@ -144,6 +144,96 @@ struct PendingScalarChunk {
     max_abs_error: f64,
     metadata: Vec<u8>,
     payload: Vec<u8>,
+}
+
+impl PendingScalarChunk {
+    pub(super) fn write(
+        self,
+        masks: &mut impl std::io::Write,
+        payloads: &mut impl std::io::Write,
+        mask_length: &mut u64,
+        payload_length: &mut u64,
+    ) -> Result<ScalarChunkRecord> {
+        let (mask_kind, mask_offset) = if self.mask_full {
+            (MASK_FULL, 0)
+        } else {
+            let offset = *mask_length;
+            for word in self.mask {
+                masks.write_all(&word.to_le_bytes())?;
+            }
+            *mask_length += (MASK_WORDS * 8) as u64;
+            (MASK_DENSE, offset)
+        };
+        let payload_offset = *payload_length;
+        let size = self.payload.len() as u64;
+        payloads.write_all(&self.payload)?;
+        *payload_length += size;
+        Ok(ScalarChunkRecord {
+            key: self.key,
+            mask_kind,
+            mask_offset,
+            codec_id: self.codec_id,
+            codec_version: CODEC_VERSION,
+            codec_flags: 0,
+            max_abs_error: self.max_abs_error,
+            metadata: self.metadata,
+            payload_offset,
+            payload_length: size,
+        })
+    }
+}
+
+pub(super) fn encode_optional_chunk<T, U>(
+    key: glam::UVec3,
+    bounds: [u32; 3],
+    samples: &[Option<U>],
+    convert: impl Fn(U) -> Result<T>,
+) -> Result<PendingScalarChunk>
+where
+    T: Scalar,
+    U: Copy,
+{
+    ensure!(samples.len() == CHUNK_VOLUME, "invalid scalar chunk length");
+    let full_extent = validate_chunk_key(key.to_array(), bounds)?;
+    let mut mask = [0; MASK_WORDS];
+    let mut values = vec![T::default(); CHUNK_VOLUME];
+    let mut first = None;
+    let mut uniform = true;
+    for (i, &sample) in samples.iter().enumerate() {
+        if let Some(sample) = sample {
+            let value = convert(sample)?;
+            ensure!(
+                value.to_domain().is_finite(),
+                "non-finite scalar chunk sample"
+            );
+            mask[i / 64] |= 1 << (i % 64);
+            values[i] = value;
+            uniform &= *first.get_or_insert(value) == value;
+        }
+    }
+    let first = first.context("empty scalar chunk")?;
+    if !full_extent {
+        validate_chunk_mask(key.to_array(), bounds, &mask)?;
+    }
+    if uniform {
+        let (codec_id, metadata) = encode_structural_uniform(first);
+        return Ok(PendingScalarChunk {
+            key: key.to_array(),
+            mask,
+            mask_full: mask.iter().all(|&word| word == u64::MAX),
+            codec_id,
+            max_abs_error: 0.0,
+            metadata,
+            payload: Vec::new(),
+        });
+    }
+    let policy = ResolvedFieldCodec {
+        selection: MsgChunkCodecSelection::AutoLossless,
+        error_tolerance: None,
+        physical_offset: 0.0,
+        physical_scale: 1.0,
+    };
+    encode_dense(key, &values, &mask, policy)
 }
 
 struct Candidate<T> {
@@ -277,35 +367,19 @@ fn encode_grid<T: Scalar>(
     chunks.sort_by_key(|chunk| chunk.key);
     let mut masks = Vec::new();
     let mut payloads = Vec::new();
+    let mut mask_length = 0;
+    let mut payload_length = 0;
     let chunks = chunks
         .into_iter()
         .map(|chunk| {
-            let (mask_kind, mask_offset) = if chunk.mask_full {
-                (MASK_FULL, 0)
-            } else {
-                let offset = masks.len() as u64;
-                for word in chunk.mask {
-                    masks.extend_from_slice(&word.to_le_bytes());
-                }
-                (MASK_DENSE, offset)
-            };
-            let payload_offset = payloads.len() as u64;
-            let payload_length = chunk.payload.len() as u64;
-            payloads.extend_from_slice(&chunk.payload);
-            ScalarChunkRecord {
-                key: chunk.key,
-                mask_kind,
-                mask_offset,
-                codec_id: chunk.codec_id,
-                codec_version: CODEC_VERSION,
-                codec_flags: 0,
-                max_abs_error: chunk.max_abs_error,
-                metadata: chunk.metadata,
-                payload_offset,
-                payload_length,
-            }
+            chunk.write(
+                &mut masks,
+                &mut payloads,
+                &mut mask_length,
+                &mut payload_length,
+            )
         })
-        .collect();
+        .collect::<Result<_>>()?;
     Ok(EncodedScalarGrid {
         directory: ScalarGridRecord {
             bounds: uvec3_to_array(grid.bounds()),

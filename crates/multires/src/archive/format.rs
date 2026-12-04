@@ -91,15 +91,15 @@ pub(super) struct ScalarChunkRecord {
 
 #[derive(Archive, Deserialize, Serialize)]
 pub(super) struct MaskGridRecord {
-    bounds: [u32; 3],
-    chunks: Vec<MaskChunkRecord>,
+    pub(super) bounds: [u32; 3],
+    pub(super) chunks: Vec<MaskChunkRecord>,
 }
 
 #[derive(Archive, Deserialize, Serialize)]
-struct MaskChunkRecord {
-    key: [u32; 3],
-    mask_kind: u8,
-    mask_offset: u64,
+pub(super) struct MaskChunkRecord {
+    pub(super) key: [u32; 3],
+    pub(super) mask_kind: u8,
+    pub(super) mask_offset: u64,
 }
 
 pub(super) const MASK_DENSE: u8 = 0;

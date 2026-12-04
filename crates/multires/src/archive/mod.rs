@@ -1,7 +1,10 @@
 //! Versioned `.msg` archive reading, writing, and memory-mapped inspection.
 
 mod chunk_codec;
+mod chunk_writer;
 mod format;
+
+pub use chunk_writer::{MsgChunkField, MsgChunkSamples, write_msg_chunks};
 
 use std::{fs::File, io::Write, path::Path};
 
@@ -586,34 +589,36 @@ impl<'a> MsgArchiveFieldLevel<'a> {
             buffer.scalar_type() == self.scalar_type,
             "chunk buffer scalar type does not match the archived field"
         );
-        let Some(chunk) = chunk_codec::find_archived_chunk(self.scalar, key.to_array()) else {
-            buffer.clear(key);
-            return Ok(false);
-        };
-        let origin = key * UVec3::splat(CHUNK_SIZE);
-        buffer.key = key;
-        buffer.extent = (self.bounds - origin).min(UVec3::splat(CHUNK_SIZE));
-        *buffer.mask = format::archived_mask_words(
-            chunk.mask_kind,
-            chunk.mask_offset.to_native(),
-            self.scalar_masks,
-        )?;
-        match &mut buffer.values {
-            MsgChunkValues::LabelU8(values) => {
-                chunk_codec::decode_archived_chunk_label_u8(self.scalar_view(), chunk, values)?;
-            }
-            MsgChunkValues::LabelU16(values) => {
-                chunk_codec::decode_archived_chunk_label_u16(self.scalar_view(), chunk, values)?;
-            }
-            MsgChunkValues::F32(values) => {
-                chunk_codec::decode_archived_chunk_f32(self.scalar_view(), chunk, values)?;
-            }
-            MsgChunkValues::F64(values) => {
-                chunk_codec::decode_archived_chunk_f64(self.scalar_view(), chunk, values)?;
-            }
-        }
-        Ok(true)
+        fill_scalar_chunk(self.scalar_view(), self.bounds, key, buffer)
     }
+}
+
+fn fill_scalar_chunk(
+    view: chunk_codec::ArchivedScalarGridView<'_>,
+    bounds: UVec3,
+    key: UVec3,
+    buffer: &mut MsgChunkBuffer,
+) -> Result<bool> {
+    let Some(chunk) = chunk_codec::find_archived_chunk(view.directory, key.to_array()) else {
+        buffer.clear(key);
+        return Ok(false);
+    };
+    let origin = key * UVec3::splat(CHUNK_SIZE);
+    buffer.key = key;
+    buffer.extent = (bounds - origin).min(UVec3::splat(CHUNK_SIZE));
+    *buffer.mask =
+        format::archived_mask_words(chunk.mask_kind, chunk.mask_offset.to_native(), view.masks)?;
+    match &mut buffer.values {
+        MsgChunkValues::LabelU8(values) => {
+            chunk_codec::decode_archived_chunk_label_u8(view, chunk, values)?
+        }
+        MsgChunkValues::LabelU16(values) => {
+            chunk_codec::decode_archived_chunk_label_u16(view, chunk, values)?
+        }
+        MsgChunkValues::F32(values) => chunk_codec::decode_archived_chunk_f32(view, chunk, values)?,
+        MsgChunkValues::F64(values) => chunk_codec::decode_archived_chunk_f64(view, chunk, values)?,
+    }
+    Ok(true)
 }
 
 impl MsgArchiveScalarAccessor<'_> {
@@ -827,7 +832,11 @@ pub fn write_msg(
         fields,
     };
     let header = rkyv::to_bytes::<Error>(&archive).context("serializing MSG header")?;
-    write_normalizations(dataset, dest, &mut offset)?;
+    write_normalizations(
+        dataset.fields().iter().map(MsgField::normalization),
+        dest,
+        &mut offset,
+    )?;
     let header_offset = offset;
     dest.write_all(&header)?;
     dest.write_all(&header_offset.to_le_bytes())?;
@@ -835,12 +844,12 @@ pub fn write_msg(
 }
 
 fn write_normalizations(
-    dataset: &MsgDataset,
+    normalizations: impl ExactSizeIterator<Item = Option<MsgNormalization>>,
     dest: &mut impl Write,
     offset: &mut u64,
 ) -> Result<()> {
     align_writer(dest, offset)?;
-    let record_count = u64::try_from(dataset.fields().len())?;
+    let record_count = u64::try_from(normalizations.len())?;
     let payload_length = 8_u64
         .checked_add(
             record_count
@@ -849,8 +858,8 @@ fn write_normalizations(
         )
         .context("normalization metadata length overflow")?;
     dest.write_all(&record_count.to_le_bytes())?;
-    for field in dataset.fields() {
-        let (kind, min, max) = match field.normalization() {
+    for normalization in normalizations {
+        let (kind, min, max) = match normalization {
             None => (0_u64, 0.0, 0.0),
             Some(normalization) => (1, normalization.min, normalization.max),
         };
