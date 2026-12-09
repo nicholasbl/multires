@@ -1,13 +1,14 @@
 # msg_tools
 
 `msg-convert` converts AMReX plotfiles, VTK XML ImageData (`.vti`), and
-single-channel image stacks into MSG archives. Formats are inferred from paths
+single-channel image stacks and multi-page TIFF volumes into MSG archives. Formats are inferred from paths
 when possible.
 
 ```sh
 msg-convert plt00010 plt00010.msg
 msg-convert simulation.vti simulation.msg
 msg-convert --input-format image-stack 'slices/*.png' labels.msg
+msg-convert segmentation.tiff labels.msg
 msg-convert --config conversion.toml
 ```
 
@@ -73,7 +74,12 @@ Normalization maps and clamps a final field with
 original finite, strictly increasing bounds remain in archive metadata. Codec
 error tolerances remain expressed in the original physical units.
 
-Image stacks must contain consistently sized L8 or L16 images. The default
+Image stacks must contain consistently sized L8 or L16 images. A single TIFF
+input is read as a volume with one Z slice per page in file order. TIFF pages
+must match in dimensions and sample format. The importer accepts unsigned 8-bit
+and 16-bit grayscale samples and nonnegative signed 16-bit grayscale samples.
+Use `[source.image-stack].spacing` to set voxel spacing, which defaults to
+`[1.0, 1.0, 1.0]` for TIFF volumes and image stacks. The default
 `mode = "label"` creates a `LabelU8` or `LabelU16` field named `labels`.
 Use `mode = "intensity"` to import raw pixel values into a continuous `f32`
 field named `intensity`. Both modes use voxel-center positions and let you

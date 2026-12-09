@@ -901,6 +901,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tiff",
  "toml",
  "wildmatch",
 ]
