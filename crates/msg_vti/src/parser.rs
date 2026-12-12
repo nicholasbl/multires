@@ -19,8 +19,10 @@ use roxmltree::Node;
 
 /// VTI importer policy.
 ///
-/// Version 0.1 imports inline-base64 and raw-appended, uncompressed `Float32`
-/// and `Float64` PointData.
+/// Imports uncompressed, inline-base64 or raw-appended `Float32` and `Float64`
+/// PointData, and translates byte-valued `vtkValidPointMask` PointData to
+/// an unsigned byte label field. Where the mask is zero, other PointData
+/// fields have no sample, even when the mask field is excluded from output.
 /// Multi-component arrays are decomposed into scalar fields with component
 /// suffixes such as `_x`, `_y`, and `_z`.
 #[derive(Debug, Clone, Default)]
@@ -220,6 +222,8 @@ struct ParseContext<'a> {
     appended: Option<&'a [u8]>,
 }
 
+const VALID_POINT_MASK: &str = "vtkValidPointMask";
+
 fn parse_root(
     node: Node<'_, '_>,
     options: &VtiImportOptions,
@@ -299,26 +303,46 @@ fn parse_image_data(
     );
     let mut found = HashSet::new();
 
-    for point_data in pieces[0]
+    let arrays = pieces[0]
         .children()
         .filter(|child| child.has_tag_name("PointData"))
-    {
-        for array_node in point_data
-            .children()
-            .filter(|child| child.has_tag_name("DataArray"))
-        {
-            let name = required_attribute(array_node, "Name")?;
-            if !requested.is_empty() && !requested.contains(name) {
-                continue;
+        .flat_map(|point_data| point_data.children())
+        .filter(|child| child.has_tag_name("DataArray"))
+        .collect::<Vec<_>>();
+    let mut mask_nodes = arrays
+        .iter()
+        .copied()
+        .filter(|array| array.attribute("Name") == Some(VALID_POINT_MASK));
+    let mask = mask_nodes
+        .next()
+        .map(|node| parse_data_array(node, &ctx, Some(point_count)))
+        .transpose()
+        .context("reading VTI vtkValidPointMask")?;
+    ensure!(
+        mask_nodes.next().is_none(),
+        "duplicate VTI vtkValidPointMask"
+    );
+    let validity = mask.as_ref().map(DataArray::payload);
+
+    for array_node in arrays {
+        let name = required_attribute(array_node, "Name")?;
+        if !requested.is_empty() && !requested.contains(name) {
+            continue;
+        }
+        found.insert(name);
+        let decoded;
+        let array = match &mask {
+            Some(mask) if name == VALID_POINT_MASK => mask,
+            _ => {
+                decoded = parse_data_array(array_node, &ctx, Some(point_count))
+                    .with_context(|| format!("reading VTI PointData array {name:?}"))?;
+                &decoded
             }
-            found.insert(name.to_owned());
-            let array = parse_data_array(array_node, &ctx, Some(point_count))
-                .with_context(|| format!("reading VTI PointData array {name:?}"))?;
-            for field in convert_data_array(array, point_extent)? {
-                dataset
-                    .add_field(field)
-                    .context("adding decomposed VTI field to MSG dataset")?;
-            }
+        };
+        for field in convert_data_array(array, point_extent, validity)? {
+            dataset
+                .add_field(field)
+                .context("adding decomposed VTI field to MSG dataset")?;
         }
     }
 
@@ -352,6 +376,7 @@ fn parse_time(node: Node<'_, '_>, ctx: &ParseContext<'_>) -> Result<Option<f64>>
             let value = match array.ty {
                 DataArrayType::F32 => f64::from(array.f32_values()?[0]),
                 DataArrayType::F64 => array.f64_values()?[0],
+                DataArrayType::ValidPointMask => bail!("VTI TimeValue must be floating-point"),
             };
             ensure!(value.is_finite(), "VTI TimeValue is not finite");
             return Ok(Some(value));
@@ -364,6 +389,7 @@ fn parse_time(node: Node<'_, '_>, ctx: &ParseContext<'_>) -> Result<Option<f64>>
 enum DataArrayType {
     F32,
     F64,
+    ValidPointMask,
 }
 
 impl DataArrayType {
@@ -371,6 +397,7 @@ impl DataArrayType {
         match self {
             Self::F32 => 4,
             Self::F64 => 8,
+            Self::ValidPointMask => 1,
         }
     }
 
@@ -378,6 +405,7 @@ impl DataArrayType {
         match self {
             Self::F32 => MsgScalarType::F32,
             Self::F64 => MsgScalarType::F64,
+            Self::ValidPointMask => MsgScalarType::LabelU8,
         }
     }
 }
@@ -455,10 +483,12 @@ fn parse_data_array<'a>(
     expected_tuple_count: Option<usize>,
 ) -> Result<DataArray<'a>> {
     let name = required_attribute(node, "Name")?.to_owned();
-    let ty = match required_attribute(node, "type")? {
-        "Float32" => DataArrayType::F32,
-        "Float64" => DataArrayType::F64,
-        other => bail!("unsupported VTI DataArray type {other:?}"),
+    let ty = match (name.as_str(), required_attribute(node, "type")?) {
+        (VALID_POINT_MASK, "Int8" | "UInt8") => DataArrayType::ValidPointMask,
+        (VALID_POINT_MASK, _) => bail!("VTI vtkValidPointMask must use Int8 or UInt8"),
+        (_, "Float32") => DataArrayType::F32,
+        (_, "Float64") => DataArrayType::F64,
+        (_, other) => bail!("unsupported VTI DataArray type {other:?}"),
     };
     let component_count = node
         .attribute("NumberOfComponents")
@@ -468,6 +498,10 @@ fn parse_data_array<'a>(
     ensure!(
         (1..=4).contains(&component_count),
         "VTI arrays must have between one and four components"
+    );
+    ensure!(
+        !matches!(ty, DataArrayType::ValidPointMask) || component_count == 1,
+        "VTI vtkValidPointMask must be scalar"
     );
     let expected_len = expected_tuple_count
         .map(|tuple_count| {
@@ -499,6 +533,12 @@ fn parse_data_array<'a>(
         ensure!(
             actual_len == expected_len,
             "VTI DataArray has {actual_len} payload bytes; expected {expected_len}"
+        );
+    }
+    if matches!(ty, DataArrayType::ValidPointMask) {
+        ensure!(
+            payload.bytes().par_iter().all(|&value| value <= 1),
+            "VTI vtkValidPointMask must contain only 0 or 1"
         );
     }
 
@@ -575,8 +615,13 @@ fn appended_payload(
     Ok(DataArrayPayload::Appended(payload))
 }
 
-fn convert_data_array(array: DataArray<'_>, extent: UVec3) -> Result<Vec<MsgField>> {
+fn convert_data_array(
+    array: &DataArray<'_>,
+    extent: UVec3,
+    validity: Option<&[u8]>,
+) -> Result<Vec<MsgField>> {
     let suffixes = ["x", "y", "z", "w"];
+    let scalar_type = array.ty.scalar_type();
     match array.ty {
         DataArrayType::F32 => {
             let values = array.f32_values()?;
@@ -585,18 +630,27 @@ fn convert_data_array(array: DataArray<'_>, extent: UVec3) -> Result<Vec<MsgFiel
                 .map(|component| {
                     let name =
                         component_name(&array.name, array.component_count, component, suffixes);
-                    let level = if array.component_count == 1 {
-                        field_level_f32(&values, extent)?
+                    let component_values;
+                    let values = if array.component_count == 1 {
+                        values.as_ref()
                     } else {
-                        let component_values = values
+                        component_values = values
                             .par_iter()
                             .skip(component)
                             .step_by(array.component_count)
                             .copied()
                             .collect::<Vec<_>>();
-                        field_level_f32(&component_values, extent)?
+                        &component_values
                     };
-                    Ok(MsgField::new(name, array.ty.scalar_type(), vec![level]))
+                    let level = field_level(
+                        values,
+                        extent,
+                        validity,
+                        scalar_type,
+                        |value| value.is_finite(),
+                        write_f32_values,
+                    )?;
+                    Ok(MsgField::new(name, scalar_type, vec![level]))
                 })
                 .collect()
         }
@@ -607,20 +661,39 @@ fn convert_data_array(array: DataArray<'_>, extent: UVec3) -> Result<Vec<MsgFiel
                 .map(|component| {
                     let name =
                         component_name(&array.name, array.component_count, component, suffixes);
-                    let level = if array.component_count == 1 {
-                        field_level_f64(&values, extent)?
+                    let component_values;
+                    let values = if array.component_count == 1 {
+                        values.as_ref()
                     } else {
-                        let component_values = values
+                        component_values = values
                             .par_iter()
                             .skip(component)
                             .step_by(array.component_count)
                             .copied()
                             .collect::<Vec<_>>();
-                        field_level_f64(&component_values, extent)?
+                        &component_values
                     };
-                    Ok(MsgField::new(name, array.ty.scalar_type(), vec![level]))
+                    let level = field_level(
+                        values,
+                        extent,
+                        validity,
+                        scalar_type,
+                        |value| value.is_finite(),
+                        write_f64_values,
+                    )?;
+                    Ok(MsgField::new(name, scalar_type, vec![level]))
                 })
                 .collect()
+        }
+        DataArrayType::ValidPointMask => {
+            let mut grid = MsgScalarGrid::new(extent, scalar_type);
+            grid.write_u8_values(Aabb3u::full_grid(extent), array.payload())
+                .map_err(|error| anyhow::anyhow!("writing VTI vtkValidPointMask: {error:?}"))?;
+            Ok(vec![MsgField::new(
+                array.name.clone(),
+                scalar_type,
+                vec![MsgFieldLevel::new(grid)],
+            )])
         }
     }
 }
@@ -638,65 +711,56 @@ fn component_name(
     }
 }
 
-fn field_level_f32(values: &[f32], extent: UVec3) -> Result<MsgFieldLevel> {
-    let mut grid = MsgScalarGrid::new(extent, MsgScalarType::F32);
-    let non_finite_count = values.par_iter().filter(|value| !value.is_finite()).count();
-    if non_finite_count == 0 {
-        write_f32_values(&mut grid, Aabb3u::full_grid(extent), values)?;
-    } else if non_finite_count <= sparse_clear_threshold(values.len()) {
-        write_f32_values(&mut grid, Aabb3u::full_grid(extent), values)?;
-        let missing = values
+fn field_level<T: Sync>(
+    values: &[T],
+    extent: UVec3,
+    validity: Option<&[u8]>,
+    scalar_type: MsgScalarType,
+    is_finite: impl Fn(&T) -> bool + Sync,
+    write_values: fn(&mut MsgScalarGrid, Aabb3u, &[T]) -> Result<()>,
+) -> Result<MsgFieldLevel> {
+    let mut grid = MsgScalarGrid::new(extent, scalar_type);
+    let is_present =
+        |index: usize, value: &T| validity.is_none_or(|mask| mask[index] == 1) && is_finite(value);
+    let missing_indices = || {
+        values
             .par_iter()
             .enumerate()
-            .filter_map(|(index, value)| (!value.is_finite()).then_some(index))
-            .collect::<Vec<_>>();
-        for index in missing {
-            grid.clear(linear_point(index, extent));
+            .filter_map(|(index, value)| (!is_present(index, value)).then_some(index))
+    };
+    let missing_count = missing_indices().count();
+    if missing_count <= sparse_clear_threshold(values.len()) {
+        write_values(&mut grid, Aabb3u::full_grid(extent), values)?;
+        if missing_count > 0 {
+            for index in missing_indices().collect::<Vec<_>>() {
+                grid.clear(linear_point(index, extent));
+            }
         }
     } else {
-        write_finite_spans_f32(&mut grid, values, extent)?;
-    }
-    Ok(MsgFieldLevel::new(grid))
-}
-
-fn field_level_f64(values: &[f64], extent: UVec3) -> Result<MsgFieldLevel> {
-    let mut grid = MsgScalarGrid::new(extent, MsgScalarType::F64);
-    let non_finite_count = values.par_iter().filter(|value| !value.is_finite()).count();
-    if non_finite_count == 0 {
-        write_f64_values(&mut grid, Aabb3u::full_grid(extent), values)?;
-    } else if non_finite_count <= sparse_clear_threshold(values.len()) {
-        write_f64_values(&mut grid, Aabb3u::full_grid(extent), values)?;
-        let missing = values
-            .par_iter()
-            .enumerate()
-            .filter_map(|(index, value)| (!value.is_finite()).then_some(index))
-            .collect::<Vec<_>>();
-        for index in missing {
-            grid.clear(linear_point(index, extent));
+        for span in present_spans(values, extent, is_present) {
+            write_values(&mut grid, span.aabb, &values[span.range])?;
         }
-    } else {
-        write_finite_spans_f64(&mut grid, values, extent)?;
     }
     Ok(MsgFieldLevel::new(grid))
 }
 
 // Sparse clear is cheap when missing samples are exceptional. Above this
-// density, writing only finite x-runs avoids allocating chunks for absent data.
+// density, writing only runs of present samples avoids allocating empty chunks.
 fn sparse_clear_threshold(value_count: usize) -> usize {
     value_count / 16
 }
 
 #[derive(Debug)]
-struct FiniteSpan {
+struct PresentSpan {
     range: std::ops::Range<usize>,
     aabb: Aabb3u,
 }
 
-fn finite_spans<T: Sync>(
+fn present_spans<T: Sync>(
     values: &[T],
     extent: UVec3,
-    is_finite: impl Fn(&T) -> bool + Sync,
-) -> Vec<FiniteSpan> {
+    is_present: impl Fn(usize, &T) -> bool + Sync,
+) -> Vec<PresentSpan> {
     let nx = extent.x as usize;
     let ny = extent.y as usize;
     values
@@ -706,18 +770,19 @@ fn finite_spans<T: Sync>(
             let y = (row_index % ny) as u32;
             let z = (row_index / ny) as u32;
             let row_start = row_index * nx;
+            let is_present = |x| is_present(row_start + x, &row[x]);
             let mut spans = Vec::new();
             let mut x = 0;
             while x < row.len() {
-                while x < row.len() && !is_finite(&row[x]) {
+                while x < row.len() && !is_present(x) {
                     x += 1;
                 }
                 let start = x;
-                while x < row.len() && is_finite(&row[x]) {
+                while x < row.len() && is_present(x) {
                     x += 1;
                 }
                 if start < x {
-                    spans.push(FiniteSpan {
+                    spans.push(PresentSpan {
                         range: row_start + start..row_start + x,
                         aabb: Aabb3u::new(
                             UVec3::new(start as u32, y, z),
@@ -729,20 +794,6 @@ fn finite_spans<T: Sync>(
             spans
         })
         .collect()
-}
-
-fn write_finite_spans_f32(grid: &mut MsgScalarGrid, values: &[f32], extent: UVec3) -> Result<()> {
-    for span in finite_spans(values, extent, |value| value.is_finite()) {
-        write_f32_values(grid, span.aabb, &values[span.range])?;
-    }
-    Ok(())
-}
-
-fn write_finite_spans_f64(grid: &mut MsgScalarGrid, values: &[f64], extent: UVec3) -> Result<()> {
-    for span in finite_spans(values, extent, |value| value.is_finite()) {
-        write_f64_values(grid, span.aabb, &values[span.range])?;
-    }
-    Ok(())
 }
 
 fn write_f32_values(grid: &mut MsgScalarGrid, aabb: Aabb3u, values: &[f32]) -> Result<()> {
@@ -931,6 +982,45 @@ mod tests {
     }
 
     #[test]
+    fn imports_signed_byte_validity_mask_as_labels() {
+        let mask = BASE64_STANDARD.encode([2, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let scalar = binary_f64(&[10.0, 0.0]);
+        let vector = binary_f32(&[20.0, 30.0, 40.0, f32::NAN]);
+        let document = document(
+            &format!(
+                r#"<DataArray type="Float64" Name="scalar" format="binary">{scalar}</DataArray>
+                   <DataArray type="Float32" Name="vector" NumberOfComponents="2" format="binary">{vector}</DataArray>
+                   <DataArray type="Int8" Name="vtkValidPointMask" format="binary">{mask}</DataArray>"#
+            ),
+            "",
+        );
+        let dataset =
+            parse_root(document.root_element(), &VtiImportOptions::default(), None).unwrap();
+        let field = dataset.field("vtkValidPointMask").unwrap();
+        assert_eq!(field.scalar_type(), MsgScalarType::LabelU8);
+        let values = field.levels()[0].values();
+        assert_eq!(values.get(UVec3::ZERO), Some(0.0));
+        assert_eq!(values.get(UVec3::X), Some(1.0));
+
+        let selected = VtiImportOptions {
+            fields: vec!["scalar".into(), "vector".into()],
+        };
+        let filtered = parse_root(document.root_element(), &selected, None).unwrap();
+        assert!(filtered.field(VALID_POINT_MASK).is_none());
+        for dataset in [dataset, filtered] {
+            for (name, valid_value) in [
+                ("scalar", Some(0.0)),
+                ("vector_x", Some(40.0)),
+                ("vector_y", None),
+            ] {
+                let values = dataset.field(name).unwrap().levels()[0].values();
+                assert_eq!(values.get(UVec3::ZERO), None);
+                assert_eq!(values.get(UVec3::X), valid_value);
+            }
+        }
+    }
+
+    #[test]
     fn reads_time_and_filters_arrays() {
         let keep = binary_f64(&[5.0, 6.0]);
         let skip = binary_f32(&[7.0, 8.0]);
@@ -968,7 +1058,15 @@ mod tests {
         let mut values = (0..64).map(|value| value as f32).collect::<Vec<_>>();
         values[37] = f32::INFINITY;
 
-        let level = field_level_f32(&values, extent).unwrap();
+        let level = field_level(
+            &values,
+            extent,
+            None,
+            MsgScalarType::F32,
+            |value| value.is_finite(),
+            write_f32_values,
+        )
+        .unwrap();
         assert_eq!(level.values().present_point_count(), 63);
         assert_eq!(level.values().get(UVec3::new(36, 0, 0)), Some(36.0));
         assert_eq!(level.values().get(UVec3::new(37, 0, 0)), None);
