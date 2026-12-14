@@ -29,6 +29,8 @@ use roxmltree::Node;
 pub struct VtiImportOptions {
     /// Exact PointData array names to import. Empty means all supported arrays.
     pub fields: Vec<String>,
+    /// Add a Float64 `<name>_magnitude` field for each imported multi-component array.
+    pub vector_magnitude: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -339,7 +341,7 @@ fn parse_image_data(
                 &decoded
             }
         };
-        for field in convert_data_array(array, point_extent, validity)? {
+        for field in convert_data_array(array, point_extent, validity, options.vector_magnitude)? {
             dataset
                 .add_field(field)
                 .context("adding decomposed VTI field to MSG dataset")?;
@@ -619,73 +621,27 @@ fn convert_data_array(
     array: &DataArray<'_>,
     extent: UVec3,
     validity: Option<&[u8]>,
+    vector_magnitude: bool,
 ) -> Result<Vec<MsgField>> {
-    let suffixes = ["x", "y", "z", "w"];
-    let scalar_type = array.ty.scalar_type();
     match array.ty {
-        DataArrayType::F32 => {
-            let values = array.f32_values()?;
-            (0..array.component_count)
-                .into_par_iter()
-                .map(|component| {
-                    let name =
-                        component_name(&array.name, array.component_count, component, suffixes);
-                    let component_values;
-                    let values = if array.component_count == 1 {
-                        values.as_ref()
-                    } else {
-                        component_values = values
-                            .par_iter()
-                            .skip(component)
-                            .step_by(array.component_count)
-                            .copied()
-                            .collect::<Vec<_>>();
-                        &component_values
-                    };
-                    let level = field_level(
-                        values,
-                        extent,
-                        validity,
-                        scalar_type,
-                        |value| value.is_finite(),
-                        write_f32_values,
-                    )?;
-                    Ok(MsgField::new(name, scalar_type, vec![level]))
-                })
-                .collect()
-        }
-        DataArrayType::F64 => {
-            let values = array.f64_values()?;
-            (0..array.component_count)
-                .into_par_iter()
-                .map(|component| {
-                    let name =
-                        component_name(&array.name, array.component_count, component, suffixes);
-                    let component_values;
-                    let values = if array.component_count == 1 {
-                        values.as_ref()
-                    } else {
-                        component_values = values
-                            .par_iter()
-                            .skip(component)
-                            .step_by(array.component_count)
-                            .copied()
-                            .collect::<Vec<_>>();
-                        &component_values
-                    };
-                    let level = field_level(
-                        values,
-                        extent,
-                        validity,
-                        scalar_type,
-                        |value| value.is_finite(),
-                        write_f64_values,
-                    )?;
-                    Ok(MsgField::new(name, scalar_type, vec![level]))
-                })
-                .collect()
-        }
+        DataArrayType::F32 => convert_float_fields(
+            array,
+            &array.f32_values()?,
+            extent,
+            validity,
+            vector_magnitude,
+            write_f32_values,
+        ),
+        DataArrayType::F64 => convert_float_fields(
+            array,
+            &array.f64_values()?,
+            extent,
+            validity,
+            vector_magnitude,
+            write_f64_values,
+        ),
         DataArrayType::ValidPointMask => {
+            let scalar_type = array.ty.scalar_type();
             let mut grid = MsgScalarGrid::new(extent, scalar_type);
             grid.write_u8_values(Aabb3u::full_grid(extent), array.payload())
                 .map_err(|error| anyhow::anyhow!("writing VTI vtkValidPointMask: {error:?}"))?;
@@ -698,17 +654,83 @@ fn convert_data_array(
     }
 }
 
-fn component_name(
-    base: &str,
-    component_count: usize,
-    component: usize,
-    suffixes: [&str; 4],
-) -> String {
+fn convert_float_fields<T: Copy + Into<f64> + Send + Sync>(
+    array: &DataArray<'_>,
+    values: &[T],
+    extent: UVec3,
+    validity: Option<&[u8]>,
+    vector_magnitude: bool,
+    write_values: fn(&mut MsgScalarGrid, Aabb3u, &[T]) -> Result<()>,
+) -> Result<Vec<MsgField>> {
+    let scalar_type = array.ty.scalar_type();
+    let is_finite = |&value: &T| value.into().is_finite();
+    let component_count = array.component_count;
     if component_count == 1 {
-        base.to_owned()
-    } else {
-        format!("{base}_{}", suffixes[component])
+        let level = field_level(
+            values,
+            extent,
+            validity,
+            scalar_type,
+            is_finite,
+            write_values,
+        )?;
+        return Ok(vec![MsgField::new(
+            array.name.clone(),
+            scalar_type,
+            vec![level],
+        )]);
     }
+
+    let mut fields = ["x", "y", "z", "w"][..component_count]
+        .par_iter()
+        .enumerate()
+        .map(|(component, suffix)| {
+            let values = values
+                .par_iter()
+                .skip(component)
+                .step_by(component_count)
+                .copied()
+                .collect::<Vec<_>>();
+            let level = field_level(
+                &values,
+                extent,
+                validity,
+                scalar_type,
+                is_finite,
+                write_values,
+            )?;
+            Ok(MsgField::new(
+                format!("{}_{suffix}", array.name),
+                scalar_type,
+                vec![level],
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    if vector_magnitude {
+        let magnitudes = values
+            .par_chunks_exact(component_count)
+            .map(|tuple| {
+                tuple.iter().fold(0.0_f64, |magnitude, &component| {
+                    magnitude.hypot(component.into())
+                })
+            })
+            .collect::<Vec<_>>();
+        let level = field_level(
+            &magnitudes,
+            extent,
+            validity,
+            MsgScalarType::F64,
+            |value| value.is_finite(),
+            write_f64_values,
+        )?;
+        fields.push(MsgField::new(
+            format!("{}_magnitude", array.name),
+            MsgScalarType::F64,
+            vec![level],
+        ));
+    }
+    Ok(fields)
 }
 
 fn field_level<T: Sync>(
@@ -982,6 +1004,35 @@ mod tests {
     }
 
     #[test]
+    fn optionally_imports_vector_magnitudes() {
+        let velocity = binary_f32(&[3.0, -4.0, 12.0, 0.0, 0.0, 0.0]);
+        let large = binary_f64(&[1e308, 1e308, 0.0, 0.0, 1e-308, 0.0, 0.0, 0.0]);
+        let document = document(
+            &format!(
+                r#"<DataArray type="Float32" Name="velocity" NumberOfComponents="3" format="binary">{velocity}</DataArray>
+                   <DataArray type="Float64" Name="large" NumberOfComponents="4" format="binary">{large}</DataArray>"#
+            ),
+            "",
+        );
+        let options = VtiImportOptions {
+            vector_magnitude: true,
+            ..Default::default()
+        };
+        let dataset = parse_root(document.root_element(), &options, None).unwrap();
+        assert_eq!(dataset.fields().len(), 9);
+        let velocity = dataset.field("velocity_magnitude").unwrap();
+        assert_eq!(velocity.scalar_type(), MsgScalarType::F64);
+        let values = velocity.levels()[0].values();
+        assert_eq!(values.get(UVec3::ZERO), Some(13.0));
+        assert_eq!(values.get(UVec3::X), Some(0.0));
+        let large = dataset.field("large_magnitude").unwrap();
+        let values = large.levels()[0].values();
+        let magnitude = values.get(UVec3::ZERO).unwrap();
+        assert!((magnitude / 1e308 - 2.0_f64.sqrt()).abs() < 1e-15);
+        assert_eq!(values.get(UVec3::X), Some(1e-308));
+    }
+
+    #[test]
     fn imports_signed_byte_validity_mask_as_labels() {
         let mask = BASE64_STANDARD.encode([2, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         let scalar = binary_f64(&[10.0, 0.0]);
@@ -1004,9 +1055,13 @@ mod tests {
 
         let selected = VtiImportOptions {
             fields: vec!["scalar".into(), "vector".into()],
+            vector_magnitude: true,
         };
         let filtered = parse_root(document.root_element(), &selected, None).unwrap();
         assert!(filtered.field(VALID_POINT_MASK).is_none());
+        assert!(filtered.field("scalar_magnitude").is_none());
+        let magnitude = filtered.field("vector_magnitude").unwrap();
+        assert_eq!(magnitude.levels()[0].values().present_point_count(), 0);
         for dataset in [dataset, filtered] {
             for (name, valid_value) in [
                 ("scalar", Some(0.0)),
@@ -1037,6 +1092,7 @@ mod tests {
             document.root_element(),
             &VtiImportOptions {
                 fields: vec!["keep".into()],
+                ..Default::default()
             },
             None,
         )
@@ -1162,7 +1218,14 @@ mod tests {
             .ok()
             .map(|names| names.split(',').map(str::to_owned).collect())
             .unwrap_or_default();
-        let (dataset, _) = import_vti(path, &VtiImportOptions { fields }).unwrap();
+        let (dataset, _) = import_vti(
+            path,
+            &VtiImportOptions {
+                fields,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         dataset.validate().unwrap();
         assert!(!dataset.fields().is_empty());
     }

@@ -12,6 +12,10 @@ path = "simulation.msg"
 # velocity_x, velocity_y, and velocity_z.
 fields = ["density", "velocity"]
 
+[source.vti]
+# Also import velocity_magnitude as a Float64 field. Defaults to false.
+vector_magnitude = true
+
 [encoding.defaults]
 codec = "auto:lossless"
 

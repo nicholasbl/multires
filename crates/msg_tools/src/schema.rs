@@ -72,8 +72,15 @@ pub(crate) struct OutputConfig {
 pub(crate) struct SourceConfig {
     pub(crate) fields: Vec<SourceFieldSelection>,
     pub(crate) amrex: Option<AmrexSourceConfig>,
+    pub(crate) vti: Option<VtiSourceConfig>,
     #[serde(rename = "image-stack")]
     pub(crate) image_stack: Option<ImageStackSourceConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct VtiSourceConfig {
+    pub(crate) vector_magnitude: bool,
 }
 
 #[derive(Debug, Deserialize)]

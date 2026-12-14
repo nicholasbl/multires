@@ -157,6 +157,12 @@ fn extension_is(path: &Path, expected: &str) -> bool {
 }
 
 fn validate_config_for_format(config: &Config, format: InputFormat) -> Result<()> {
+    if format != InputFormat::Vti {
+        ensure!(
+            config.source.vti.is_none(),
+            "[source.vti] options require VTI input"
+        );
+    }
     if format != InputFormat::Amrex {
         ensure!(
             config.source.amrex.is_none(),
@@ -268,7 +274,19 @@ fn import_from_vti(resolved: &Resolved) -> Result<(MsgDataset, String)> {
     } else {
         resolved.cli_fields.clone()
     };
-    let (dataset, timings) = import_vti(&resolved.input, &VtiImportOptions { fields })?;
+    let vector_magnitude = resolved
+        .config
+        .source
+        .vti
+        .as_ref()
+        .is_some_and(|vti| vti.vector_magnitude);
+    let (dataset, timings) = import_vti(
+        &resolved.input,
+        &VtiImportOptions {
+            fields,
+            vector_magnitude,
+        },
+    )?;
     Ok((
         dataset,
         format!(
@@ -514,6 +532,9 @@ path = "sample.msg"
 [source]
 fields = ["density", "velocity"]
 
+[source.vti]
+vector_magnitude = true
+
 [encoding.defaults]
 codec = "auto:lossless"
 
@@ -534,6 +555,9 @@ error = { relative_percent = 0.1 }
             ["density", "velocity"]
         );
         assert_eq!(config.encoding.fields.len(), 1);
+        assert!(config.source.vti.as_ref().unwrap().vector_magnitude);
+        validate_config_for_format(&config, InputFormat::Vti).unwrap();
+        assert!(validate_config_for_format(&config, InputFormat::Amrex).is_err());
     }
 
     #[test]
